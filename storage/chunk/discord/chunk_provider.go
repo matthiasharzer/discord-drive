@@ -11,12 +11,25 @@ import (
 	"github.com/matthiasharzer/discord-drive/storage/chunk"
 )
 
+type syncPipeWriter struct {
+	*io.PipeWriter
+	done <-chan error
+}
+
+func (w *syncPipeWriter) Close() error {
+	if err := w.PipeWriter.Close(); err != nil {
+		return err
+	}
+	return <-w.done
+}
+
 type ChunkProvider struct {
 	client          *discordgo.Session
 	channelID       string
 	messageIDLookup map[int]string
 	latestMessageID string
 	mu              *sync.Mutex
+	dgSenderMu      *sync.Mutex
 }
 
 func NewProvider(client *discordgo.Session, channelID string) chunk.Provider {
@@ -25,6 +38,7 @@ func NewProvider(client *discordgo.Session, channelID string) chunk.Provider {
 		channelID:       channelID,
 		messageIDLookup: make(map[int]string),
 		mu:              &sync.Mutex{},
+		dgSenderMu:      &sync.Mutex{},
 	}
 }
 
@@ -63,6 +77,7 @@ func (p *ChunkProvider) Writer(chunkIndex int) (io.WriteCloser, error) {
 	chunkIndexStr := fmt.Sprintf("%d", chunkIndex)
 
 	pr, pw := io.Pipe()
+	done := make(chan error, 1)
 
 	go func() {
 		defer func() {
@@ -73,6 +88,7 @@ func (p *ChunkProvider) Writer(chunkIndex int) (io.WriteCloser, error) {
 		}()
 
 		message, err := p.client.ChannelFileSend(p.channelID, chunkIndexStr, pr)
+		done <- err
 		if err != nil {
 			logging.Error("error sending file to Discord channel", "err", err)
 			return
@@ -83,7 +99,7 @@ func (p *ChunkProvider) Writer(chunkIndex int) (io.WriteCloser, error) {
 		p.mu.Unlock()
 	}()
 
-	return pw, nil
+	return &syncPipeWriter{PipeWriter: pw, done: done}, nil
 }
 
 func (p *ChunkProvider) Reader(chunkIndex int) (io.ReadCloser, error) {
